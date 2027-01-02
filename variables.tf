@@ -1,3 +1,32 @@
+variable "kms_key_ids" {
+  description = <<-EOT
+    Map of log group name to the ARN of the KMS key that encrypts it, for a key made in the same apply with
+    this module's kms_key_policy_statements in its policy. It is not in log_groups because the key's policy
+    is worked out from log_groups, and Terraform refuses the circle. A key that exists already can go in
+    kms_key_id on the log group instead.
+  EOT
+  type        = map(string)
+  default     = {}
+  nullable    = false
+
+  # These look at log_groups too. They are here and not on log_groups, because a validation there that
+  # reads this variable would bring back the circle.
+  validation {
+    condition     = length(setsubtract(keys(var.kms_key_ids), keys(var.log_groups))) == 0
+    error_message = "Each key of kms_key_ids must be the name of a log group in log_groups."
+  }
+
+  validation {
+    condition     = alltrue([for arn in values(var.kms_key_ids) : can(regex("^arn:[^:]+:kms:", arn))])
+    error_message = "Each value of kms_key_ids must be the ARN of a KMS key (the arns output of libre-devops/kms-key/aws), not its id or alias."
+  }
+
+  validation {
+    condition     = alltrue([for name in keys(var.kms_key_ids) : try(var.log_groups[name].kms_key_id == null, true)])
+    error_message = "A log group has its key twice: set kms_key_id on the log group or an entry in kms_key_ids, not both."
+  }
+}
+
 variable "log_groups" {
   description = <<-EOT
     CloudWatch Logs log groups to create, keyed by log group name. A name is 1 to 512 letters,
@@ -18,7 +47,8 @@ variable "log_groups" {
       group can remove it. deletion_protection_enabled = true makes AWS refuse to delete the log
       group. skip_destroy = true leaves the log group in the account when Terraform destroys it.
     - kms_key_id unset: CloudWatch Logs encrypts log data with a key of its own. Give the ARN of a
-      symmetric KMS key to use yours. Its key policy has to let the Logs service of the Region use it.
+      symmetric KMS key to use yours. Its key policy has to let the Logs service of the Region use it,
+      which kms_key_policy_statements does. A key made in the same apply goes in kms_key_ids.
 
     METRIC FILTERS: metric_filters, keyed by filter name, turn log events that match pattern into a
     CloudWatch metric; pattern "" matches every event. metric_transformation takes the metric's name

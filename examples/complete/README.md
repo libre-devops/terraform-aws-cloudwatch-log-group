@@ -14,10 +14,13 @@
 
 # Complete example
 
-A log group encrypted with a KMS key whose policy lets CloudWatch Logs use it for log groups of this
-account only, with a metric filter that counts errors, a stream, and a data protection policy that
-masks email addresses. The environment comes from the Terraform workspace (`terraform.workspace`),
-not a variable. Run it with `just e2e complete`, which applies the stack then always destroys it.
+A log group encrypted with a KMS key whose policy lets CloudWatch Logs use it for that log group only,
+with a metric filter that counts errors, a stream, and a data protection policy that masks email
+addresses. The statement in the key's policy is the module's `kms_key_policy_statements`, so the key and
+the log group are made in one apply. `write_policy_json` and `read_policy_json` are the IAM policies for
+what writes to the log group and for whoever reads it. The environment comes from the Terraform
+workspace (`terraform.workspace`), not a variable. Run it with `just e2e complete`, which applies the
+stack then always destroys it.
 
 The KMS key stays pending deletion for 30 days after a destroy, which costs nothing.
 
@@ -27,10 +30,6 @@ The KMS key stays pending deletion for 30 days after a destroy, which costs noth
 ## Example configuration
 
 ```hcl
-data "aws_caller_identity" "current" {}
-
-data "aws_partition" "current" {}
-
 locals {
   region = lookup(var.regions, var.loc, "eu-west-2")
 
@@ -58,8 +57,8 @@ module "tags" {
   }
 }
 
-# A key CloudWatch Logs encrypts the log group with. IAM cannot grant a service, so the key policy
-# does: for the Logs service of this Region, and for log groups of this account only.
+# The key that CloudWatch Logs encrypts the log group with. IAM cannot grant a service, so the key's own
+# policy does: the module writes the statement, for this log group only.
 module "kms" {
   source  = "libre-devops/kms-key/aws"
   version = "~> 6.0"
@@ -69,23 +68,8 @@ module "kms" {
 
   kms_keys = {
     (local.key_name) = {
-      description = "CloudWatch Logs log groups for ${var.short} in ${terraform.workspace}."
-
-      policy_statements = [{
-        sid     = "AllowCloudWatchLogs"
-        actions = ["kms:Encrypt", "kms:Decrypt", "kms:ReEncrypt*", "kms:GenerateDataKey*", "kms:Describe*"]
-
-        principals = [{
-          type        = "Service"
-          identifiers = ["logs.${local.region}.amazonaws.com"]
-        }]
-
-        conditions = [{
-          test     = "StringLike"
-          variable = "kms:EncryptionContext:aws:logs:arn"
-          values   = ["arn:${data.aws_partition.current.partition}:logs:${local.region}:${data.aws_caller_identity.current.account_id}:log-group:*"]
-        }]
-      }]
+      description       = "CloudWatch Logs log groups for ${var.short} in ${terraform.workspace}."
+      policy_statements = module.logs.kms_key_policy_statements[local.log_group]
     }
   }
 }
@@ -98,10 +82,12 @@ module "logs" {
   region = local.region
   tags   = module.tags.tags
 
+  # Beside log_groups, because the key's policy is worked out from log_groups.
+  kms_key_ids = { (local.log_group) = module.kms.arns[local.key_name] }
+
   log_groups = {
     (local.log_group) = {
       retention_in_days = 30
-      kms_key_id        = module.kms.arns[local.key_name]
       streams           = ["app"]
 
       # Counts the log events that hold the word ERROR, and sends 0 when none of them does.
@@ -153,9 +139,7 @@ module "logs" {
 
 ## Providers
 
-| Name | Version |
-| ---- | ------- |
-| <a name="provider_aws"></a> [aws](#provider\_aws) | >= 6.28.0, < 7.0.0 |
+No providers.
 
 ## Modules
 
@@ -167,10 +151,7 @@ module "logs" {
 
 ## Resources
 
-| Name | Type |
-| ---- | ---- |
-| [aws_caller_identity.current](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/caller_identity) | data source |
-| [aws_partition.current](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/partition) | data source |
+No resources.
 
 ## Inputs
 
@@ -188,5 +169,7 @@ module "logs" {
 | ---- | ----------- |
 | <a name="output_metric_filter_ids"></a> [metric\_filter\_ids](#output\_metric\_filter\_ids) | Map of "log group:filter" to the id of the metric filter. |
 | <a name="output_names"></a> [names](#output\_names) | Map of log\_groups key to the log group's name. |
+| <a name="output_read_policy_json"></a> [read\_policy\_json](#output\_read\_policy\_json) | IAM policy, as JSON, for whoever reads and queries the log group. |
 | <a name="output_retention_in_days"></a> [retention\_in\_days](#output\_retention\_in\_days) | Map of log\_groups key to the days its log events are kept. |
+| <a name="output_write_policy_json"></a> [write\_policy\_json](#output\_write\_policy\_json) | IAM policy, as JSON, for what writes to the log group. |
 <!-- END_TF_DOCS -->

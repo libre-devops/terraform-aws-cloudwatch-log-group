@@ -1,7 +1,3 @@
-data "aws_caller_identity" "current" {}
-
-data "aws_partition" "current" {}
-
 locals {
   region = lookup(var.regions, var.loc, "eu-west-2")
 
@@ -29,8 +25,8 @@ module "tags" {
   }
 }
 
-# A key CloudWatch Logs encrypts the log group with. IAM cannot grant a service, so the key policy
-# does: for the Logs service of this Region, and for log groups of this account only.
+# The key that CloudWatch Logs encrypts the log group with. IAM cannot grant a service, so the key's own
+# policy does: the module writes the statement, for this log group only.
 module "kms" {
   source  = "libre-devops/kms-key/aws"
   version = "~> 6.0"
@@ -40,23 +36,8 @@ module "kms" {
 
   kms_keys = {
     (local.key_name) = {
-      description = "CloudWatch Logs log groups for ${var.short} in ${terraform.workspace}."
-
-      policy_statements = [{
-        sid     = "AllowCloudWatchLogs"
-        actions = ["kms:Encrypt", "kms:Decrypt", "kms:ReEncrypt*", "kms:GenerateDataKey*", "kms:Describe*"]
-
-        principals = [{
-          type        = "Service"
-          identifiers = ["logs.${local.region}.amazonaws.com"]
-        }]
-
-        conditions = [{
-          test     = "StringLike"
-          variable = "kms:EncryptionContext:aws:logs:arn"
-          values   = ["arn:${data.aws_partition.current.partition}:logs:${local.region}:${data.aws_caller_identity.current.account_id}:log-group:*"]
-        }]
-      }]
+      description       = "CloudWatch Logs log groups for ${var.short} in ${terraform.workspace}."
+      policy_statements = module.logs.kms_key_policy_statements[local.log_group]
     }
   }
 }
@@ -69,10 +50,12 @@ module "logs" {
   region = local.region
   tags   = module.tags.tags
 
+  # Beside log_groups, because the key's policy is worked out from log_groups.
+  kms_key_ids = { (local.log_group) = module.kms.arns[local.key_name] }
+
   log_groups = {
     (local.log_group) = {
       retention_in_days = 30
-      kms_key_id        = module.kms.arns[local.key_name]
       streams           = ["app"]
 
       # Counts the log events that hold the word ERROR, and sends 0 when none of them does.

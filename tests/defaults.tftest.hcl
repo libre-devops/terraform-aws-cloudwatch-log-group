@@ -3,6 +3,24 @@
 #   terraform init -backend=false && terraform test
 
 mock_provider "aws" {
+  mock_data "aws_caller_identity" {
+    defaults = {
+      account_id = "111122223333"
+    }
+  }
+
+  mock_data "aws_partition" {
+    defaults = {
+      partition = "aws"
+    }
+  }
+
+  mock_data "aws_region" {
+    defaults = {
+      region = "eu-west-2"
+    }
+  }
+
   mock_resource "aws_cloudwatch_log_group" {
     defaults = {
       arn = "arn:aws:logs:eu-west-2:111122223333:log-group:/ldo/tst/app"
@@ -351,6 +369,163 @@ run "outputs" {
   }
 }
 
+# The whole documents, as their holder gets them, for a log group without a key of its own.
+run "write_policy" {
+  command = plan
+
+  assert {
+    condition = jsondecode(output.write_policy_json) == {
+      Version = "2012-10-17"
+      Statement = [{
+        Sid      = "WriteLogEvents"
+        Effect   = "Allow"
+        Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+        Resource = ["arn:aws:logs:eu-west-2:111122223333:log-group:/ldo/tst/app:*"]
+      }]
+    }
+    error_message = "A writer should create streams and write events below the log group, and do nothing else."
+  }
+}
+
+run "read_policy" {
+  command = plan
+
+  assert {
+    condition = jsondecode(output.read_policy_json) == {
+      Version = "2012-10-17"
+      Statement = [
+        {
+          Sid      = "ReadLogEvents"
+          Effect   = "Allow"
+          Action   = ["logs:DescribeLogStreams", "logs:FilterLogEvents", "logs:GetLogEvents", "logs:GetLogGroupFields", "logs:GetLogRecord", "logs:GetQueryResults", "logs:StartQuery"]
+          Resource = ["arn:aws:logs:eu-west-2:111122223333:log-group:/ldo/tst/app", "arn:aws:logs:eu-west-2:111122223333:log-group:/ldo/tst/app:*"]
+        },
+        {
+          Sid      = "StopQueries"
+          Effect   = "Allow"
+          Action   = ["logs:StopQuery"]
+          Resource = ["*"]
+        },
+      ]
+    }
+    error_message = "A reader should read and query the log group, and do nothing else."
+  }
+}
+
+run "policies_by_log_group" {
+  command = plan
+
+  variables {
+    region = "eu-west-1"
+    log_groups = {
+      "/ldo/tst/app"   = { kms_key_id = "arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab" }
+      "/ldo/tst/audit" = { kms_key_id = "arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab" }
+      "/ldo/tst/plain" = {}
+    }
+  }
+
+  assert {
+    condition = alltrue([
+      keys(output.write_policy_json_by_log_group) == ["/ldo/tst/app", "/ldo/tst/audit", "/ldo/tst/plain"],
+      keys(output.read_policy_json_by_log_group) == ["/ldo/tst/app", "/ldo/tst/audit", "/ldo/tst/plain"],
+    ])
+    error_message = "Each log group should have a policy of its own, and there should be no other."
+  }
+
+  assert {
+    condition     = jsondecode(output.write_policy_json).Statement[0].Resource == [for name in ["app", "audit", "plain"] : "arn:aws:logs:eu-west-1:111122223333:log-group:/ldo/tst/${name}:*"]
+    error_message = "write_policy_json should cover every log group, in the Region of the log groups."
+  }
+
+  assert {
+    condition     = jsondecode(output.write_policy_json_by_log_group["/ldo/tst/plain"]).Statement[*].Sid == ["WriteLogEvents"] && jsondecode(output.read_policy_json_by_log_group["/ldo/tst/plain"]).Statement[*].Sid == ["ReadLogEvents", "StopQueries"]
+    error_message = "A log group without a key of its own should need no KMS permission."
+  }
+
+  assert {
+    condition     = jsondecode(output.write_policy_json_by_log_group["/ldo/tst/app"]).Statement[0].Resource == ["arn:aws:logs:eu-west-1:111122223333:log-group:/ldo/tst/app:*"] && jsondecode(output.read_policy_json_by_log_group["/ldo/tst/app"]).Statement[0].Resource == ["arn:aws:logs:eu-west-1:111122223333:log-group:/ldo/tst/app", "arn:aws:logs:eu-west-1:111122223333:log-group:/ldo/tst/app:*"]
+    error_message = "The policy of one log group should name that one only."
+  }
+
+  # The key of two log groups is named once.
+  assert {
+    condition = jsondecode(output.write_policy_json).Statement[1] == {
+      Sid       = "EncryptLogEvents"
+      Effect    = "Allow"
+      Action    = ["kms:Decrypt", "kms:DescribeKey", "kms:GenerateDataKey"]
+      Resource  = ["arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab"]
+      Condition = { StringEquals = { "kms:ViaService" = "logs.eu-west-1.amazonaws.com" } }
+    }
+    error_message = "A writer should be able to use the log groups' key, through CloudWatch Logs of their Region only."
+  }
+
+  assert {
+    condition = jsondecode(output.read_policy_json).Statement[2] == {
+      Sid       = "DecryptLogEvents"
+      Effect    = "Allow"
+      Action    = ["kms:Decrypt"]
+      Resource  = ["arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab"]
+      Condition = { StringEquals = { "kms:ViaService" = "logs.eu-west-1.amazonaws.com" } }
+    }
+    error_message = "A reader should be able to decrypt with the log groups' key, through CloudWatch Logs of their Region only."
+  }
+}
+
+run "a_key_in_kms_key_ids" {
+  command = plan
+
+  variables {
+    log_groups = {
+      "/ldo/tst/app"   = {}
+      "/ldo/tst/plain" = {}
+    }
+    kms_key_ids = { "/ldo/tst/app" = "arn:aws:kms:eu-west-2:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab" }
+  }
+
+  assert {
+    condition     = aws_cloudwatch_log_group.this["/ldo/tst/app"].kms_key_id == "arn:aws:kms:eu-west-2:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab" && aws_cloudwatch_log_group.this["/ldo/tst/plain"].kms_key_id == null
+    error_message = "The log group named in kms_key_ids should get the key, and no other."
+  }
+
+  assert {
+    condition     = jsondecode(output.write_policy_json_by_log_group["/ldo/tst/app"]).Statement[1].Resource == ["arn:aws:kms:eu-west-2:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab"] && length(jsondecode(output.write_policy_json_by_log_group["/ldo/tst/plain"]).Statement) == 1
+    error_message = "A key in kms_key_ids should be in the policies, as one in log_groups is."
+  }
+}
+
+run "kms_key_policy_statements" {
+  command = plan
+
+  variables {
+    log_groups = {
+      "/ldo/tst/app" = {}
+      "generated"    = { name_prefix = "/ldo/tst/generated-" }
+    }
+  }
+
+  assert {
+    condition = output.kms_key_policy_statements["/ldo/tst/app"] == [{
+      sid        = "CloudWatchLogsUseKey${substr(sha256("/ldo/tst/app"), 0, 8)}"
+      effect     = "Allow"
+      actions    = ["kms:Encrypt", "kms:Decrypt", "kms:ReEncrypt*", "kms:GenerateDataKey*", "kms:Describe*"]
+      resources  = ["*"]
+      principals = [{ type = "Service", identifiers = ["logs.eu-west-2.amazonaws.com"] }]
+      conditions = [{ test = "StringEquals", variable = "kms:EncryptionContext:aws:logs:arn", values = ["arn:aws:logs:eu-west-2:111122223333:log-group:/ldo/tst/app"] }]
+    }]
+    error_message = "The statement should let CloudWatch Logs of the Region use the key for this log group only."
+  }
+
+  assert {
+    condition     = output.kms_key_policy_statements["generated"][0].conditions == [{ test = "StringLike", variable = "kms:EncryptionContext:aws:logs:arn", values = ["arn:aws:logs:eu-west-2:111122223333:log-group:/ldo/tst/generated-*"] }]
+    error_message = "For a log group with name_prefix the statement should cover the names that begin with it."
+  }
+
+  assert {
+    condition     = length(distinct([for statements in values(output.kms_key_policy_statements) : statements[0].sid])) == 2
+    error_message = "The Sids of two log groups should differ, so that both fit in one key's policy."
+  }
+}
+
 run "warns_without_log_groups" {
   command = plan
 
@@ -359,6 +534,11 @@ run "warns_without_log_groups" {
   }
 
   expect_failures = [check.has_log_groups]
+
+  assert {
+    condition     = output.write_policy_json == null && output.read_policy_json == null && length(output.write_policy_json_by_log_group) == 0 && length(output.read_policy_json_by_log_group) == 0 && length(output.kms_key_policy_statements) == 0
+    error_message = "Without a log group there should be no policy, and not one that allows nothing."
+  }
 }
 
 run "warns_when_logs_never_expire" {
@@ -540,6 +720,37 @@ run "refuses_a_key_that_is_not_an_arn" {
   }
 
   expect_failures = [var.log_groups]
+}
+
+run "refuses_a_key_for_a_log_group_that_is_not_there" {
+  command = plan
+
+  variables {
+    kms_key_ids = { "/ldo/tst/other" = "arn:aws:kms:eu-west-2:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab" }
+  }
+
+  expect_failures = [var.kms_key_ids]
+}
+
+run "refuses_an_alias_in_kms_key_ids" {
+  command = plan
+
+  variables {
+    kms_key_ids = { "/ldo/tst/app" = "alias/logs" }
+  }
+
+  expect_failures = [var.kms_key_ids]
+}
+
+run "refuses_a_key_in_two_places" {
+  command = plan
+
+  variables {
+    log_groups  = { "/ldo/tst/app" = { kms_key_id = "arn:aws:kms:eu-west-2:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab" } }
+    kms_key_ids = { "/ldo/tst/app" = "arn:aws:kms:eu-west-2:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab" }
+  }
+
+  expect_failures = [var.kms_key_ids]
 }
 
 run "refuses_a_data_protection_policy_that_is_not_json" {
